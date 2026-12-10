@@ -181,14 +181,15 @@ fn confirm_in_terminal(warning: &str) -> bool {
 /// dialog off the main thread so the event loop keeps going.
 fn install_with_consent(app: AppHandle, p: PathBuf) {
     std::thread::spawn(move || {
-        let warning = match packages::peek(&p) {
-            Ok(Some(m)) => packages::install_warning(&m, &p),
-            Ok(None) => None,
+        // One captured copy serves both the dialog and the install.
+        let pending = match packages::prepare(&p) {
+            Ok(pending) => pending,
             Err(e) => {
                 eprintln!("deskhatch: cannot open {}: {e}", p.display());
                 return;
             }
         };
+        let warning = pending.manifest.as_ref().and_then(|m| packages::install_warning(m, &p));
         if let Some(w) = warning {
             use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
             let yes = app
@@ -203,7 +204,7 @@ fn install_with_consent(app: AppHandle, p: PathBuf) {
                 return;
             }
         }
-        match packages::import(&p, None) {
+        match packages::install(pending, None) {
             Ok(m) => {
                 let standalone = packages::launcher_is_standalone(&m);
                 let _ = packages::create_launcher_for(&m, standalone);
@@ -302,18 +303,13 @@ fn main() {
         Some("install") => {
             let src = args.get(1).cloned().unwrap_or_else(|| usage());
             let name = flag(&args, "--name");
-            match packages::peek(Path::new(&src)) {
-                Ok(Some(peeked)) => {
-                    if let Some(w) = packages::install_warning(&peeked, Path::new(&src)) {
-                        if !has(&args, "--yes") && !confirm_in_terminal(&w) {
-                            fatal("not installed");
-                        }
-                    }
+            let pending = packages::prepare(Path::new(&src)).unwrap_or_else(|e| fatal(&e.to_string()));
+            if let Some(w) = pending.manifest.as_ref().and_then(|m| packages::install_warning(m, Path::new(&src))) {
+                if !has(&args, "--yes") && !confirm_in_terminal(&w) {
+                    fatal("not installed");
                 }
-                Ok(None) => {}
-                Err(e) => fatal(&e.to_string()),
             }
-            let m = packages::import(Path::new(&src), name.as_deref()).unwrap_or_else(|e| fatal(&e.to_string()));
+            let m = packages::install(pending, name.as_deref()).unwrap_or_else(|e| fatal(&e.to_string()));
             println!("installed {} ({}) -> {}", m.name, m.id, store::app_dir(&m.id).display());
             if !has(&args, "--no-launcher") {
                 let _ = packages::ensure_gallery_launcher();
@@ -456,17 +452,17 @@ fn main() {
             if p.exists() {
                 // Opened from a file manager: anything that asks for more than `web` is shown to
                 // the user in a dialog first, from the gallery.
-                let needs_ok = match packages::peek(p) {
-                    Ok(Some(pm)) => packages::install_warning(&pm, p).is_some(),
-                    Ok(None) => false,
-                    Err(e) => fatal(&e.to_string()),
-                };
+                // Decide on the captured copy and install that same copy: a file swapped after
+                // the check must not slip in without the dialog.
+                let pending = packages::prepare(p).unwrap_or_else(|e| fatal(&e.to_string()));
+                let needs_ok = pending.manifest.as_ref().and_then(|m| packages::install_warning(m, p)).is_some();
                 if needs_ok {
+                    drop(pending);
                     let _ = PENDING_INSTALL.set(p.to_path_buf());
                     run_gui(None, false);
                     return;
                 }
-                let m = packages::import(p, None).unwrap_or_else(|e| fatal(&e.to_string()));
+                let m = packages::install(pending, None).unwrap_or_else(|e| fatal(&e.to_string()));
                 let _ = packages::create_launcher(&m);
                 run_gui(Some(store::app_dir(&m.id)), false)
             } else {

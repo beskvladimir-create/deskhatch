@@ -501,7 +501,9 @@ pub async fn gallery_import(app: AppHandle, window: Window) -> R<Option<String>>
     if p.file_name().and_then(|n| n.to_str()) == Some("app.json") {
         p = p.parent().unwrap().to_path_buf();
     }
-    if let Some(w) = packages::peek(&p).map_err(|e| e.to_string())?.as_ref().and_then(|m| packages::install_warning(m, &p)) {
+    // One captured copy serves both the dialog and the install.
+    let pending = packages::prepare(&p).map_err(|e| e.to_string())?;
+    if let Some(w) = pending.manifest.as_ref().and_then(|m| packages::install_warning(m, &p)) {
         use tauri_plugin_dialog::{MessageDialogButtons, MessageDialogKind};
         let yes = app
             .dialog()
@@ -514,7 +516,7 @@ pub async fn gallery_import(app: AppHandle, window: Window) -> R<Option<String>>
             return Ok(None);
         }
     }
-    let m = packages::import(&p, None).map_err(|e| e.to_string())?;
+    let m = packages::install(pending, None).map_err(|e| e.to_string())?;
     let _ = packages::create_launcher(&m);
     Ok(Some(m.id))
 }

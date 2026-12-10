@@ -97,41 +97,85 @@ pub fn replaces_other(id: &str, src: &Path) -> bool {
     installed_source(id).as_deref() != Some(src.as_path())
 }
 
-/// Read the manifest of a package without installing it, so the caller can show the user what
-/// it asks for. `None` for a bare HTML file, which always installs at the `web` tier.
-pub fn peek(source: &Path) -> Result<Option<Manifest>> {
+/// What a source holds, captured once. A `.hatch` is unpacked here and a folder is copied here,
+/// into a staging folder of their own; the consent dialog reads the manifest from that copy and
+/// `install` installs that same copy. A file or folder changed on disk while the dialog is open
+/// is therefore never what gets installed.
+pub struct Pending {
+    src: PathBuf,
+    kind: PendingKind,
+    staging: Option<PathBuf>,
+    pub manifest: Option<Manifest>,
+}
+
+enum PendingKind {
+    /// Unpacked or copied into staging; the package root inside it.
+    Staged(PathBuf),
+    /// The installed app's own folder, reinstalled in place.
+    InPlace,
+    /// A bare HTML page: a manifest is synthesised at install.
+    Html,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if let Some(s) = &self.staging {
+            let _ = fs::remove_dir_all(s);
+        }
+    }
+}
+
+fn staging_dir() -> PathBuf {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    store::root().join("tmp").join(format!("stage-{}-{n}", std::process::id()))
+}
+
+/// Capture a source for approval and installation. See [`Pending`].
+pub fn prepare(source: &Path) -> Result<Pending> {
     let src = source
         .canonicalize()
         .map_err(|_| PkgError::Other(format!("not found: {}", source.display())))?;
-    if src.is_dir() {
-        return Ok(Some(Manifest::load(&src)?));
-    }
     let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    if ext == "hatch" || ext == "zip" {
-        // Unpack exactly as the install will, and read the manifest from the unpacked tree, so
-        // the dialog shows what will really be installed. Nothing leaves the staging folder.
-        store::ensure_dirs()?;
-        let tmp = store::root().join("tmp").join(format!("peek-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp)?;
-        let res = (|| -> Result<Manifest> {
-            unzip_to(&src, &tmp)?;
-            let mut root = tmp.clone();
-            if !root.join("app.json").exists() {
-                let entries: Vec<_> = fs::read_dir(&root)?.filter_map(|e| e.ok()).collect();
-                if entries.len() == 1 && entries[0].path().is_dir() {
-                    root = entries[0].path();
-                }
+    if !src.is_dir() && (ext == "html" || ext == "htm") {
+        return Ok(Pending { src, kind: PendingKind::Html, staging: None, manifest: None });
+    }
+    if src.is_dir() {
+        let m = Manifest::load(&src)?;
+        if store::app_dir(&m.id).canonicalize().ok().as_deref() == Some(src.as_path()) {
+            return Ok(Pending { src, kind: PendingKind::InPlace, staging: None, manifest: Some(m) });
+        }
+    } else if ext != "hatch" && ext != "zip" {
+        return Err(PkgError::Other(format!(
+            "unsupported source {} (expected a folder with app.json, a .hatch file or an .html file)",
+            src.display()
+        )));
+    }
+    store::ensure_dirs()?;
+    let tmp = staging_dir();
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp)?;
+    // From here on the staging folder belongs to `p` and is removed when it is dropped.
+    let mut p = Pending { src, kind: PendingKind::InPlace, staging: Some(tmp.clone()), manifest: None };
+    let root = if p.src.is_dir() {
+        let root = tmp.join("pkg");
+        copy_dir(&p.src, &root)?;
+        root
+    } else {
+        unzip_to(&p.src, &tmp)?;
+        // Allow the archive to contain a single top-level folder.
+        let mut root = tmp.clone();
+        if !root.join("app.json").exists() {
+            let entries: Vec<_> = fs::read_dir(&root)?.filter_map(|e| e.ok()).collect();
+            if entries.len() == 1 && entries[0].path().is_dir() {
+                root = entries[0].path();
             }
-            Ok(Manifest::load(&root)?)
-        })();
-        let _ = fs::remove_dir_all(&tmp);
-        return Ok(Some(res?));
-    }
-    if ext == "html" || ext == "htm" {
-        return Ok(None);
-    }
-    Err(PkgError::Other(format!("unsupported source {}", src.display())))
+        }
+        root
+    };
+    p.manifest = Some(Manifest::load(&root)?);
+    p.kind = PendingKind::Staged(root);
+    Ok(p)
 }
 
 /// What the user must approve before this package is installed, or `None` when there is
@@ -177,95 +221,73 @@ pub fn install_warning(m: &Manifest, src: &Path) -> Option<String> {
     ))
 }
 
-pub fn import(source: &Path, name_override: Option<&str>) -> Result<Manifest> {
-    store::ensure_dirs()?;
-    let src = source
-        .canonicalize()
-        .map_err(|_| PkgError::Other(format!("not found: {}", source.display())))?;
-
-    if src.is_dir() {
-        let m = Manifest::load(&src)?;
-        let dest = store::app_dir(&m.id);
-        if dest.exists() && dest.canonicalize().ok().as_deref() != Some(&src) {
-            let same_source = !replaces_other(&m.id, &src);
-            fs::remove_dir_all(&dest)?;
-            if !same_source {
-                forget_grants(&m.id);
-            }
+/// Install exactly the copy captured by [`prepare`].
+pub fn install(p: Pending, name_override: Option<&str>) -> Result<Manifest> {
+    let m = p.manifest.clone();
+    match (&p.kind, m) {
+        (PendingKind::Html, _) => install_html(&p.src, name_override),
+        (PendingKind::InPlace, Some(m)) => {
+            let dest = store::app_dir(&m.id);
+            ensure_icon(&dest, &m);
+            Ok(rename_installed(&dest, m, name_override))
         }
-        if dest.canonicalize().ok().as_deref() != Some(&src) {
-            copy_dir(&src, &dest)?;
+        (PendingKind::Staged(root), Some(m)) if p.src.is_dir() => {
+            let dest = store::app_dir(&m.id);
+            if dest.exists() {
+                let same_source = !replaces_other(&m.id, &p.src);
+                fs::remove_dir_all(&dest)?;
+                if !same_source {
+                    forget_grants(&m.id);
+                }
+            }
+            copy_dir(root, &dest)?;
             let mark = source_mark(&m.id);
             let _ = fs::create_dir_all(mark.parent().unwrap());
-            let _ = fs::write(&mark, src.to_string_lossy().as_bytes());
+            let _ = fs::write(&mark, p.src.to_string_lossy().as_bytes());
+            ensure_icon(&dest, &m);
+            Ok(rename_installed(&dest, m, name_override))
         }
-        ensure_icon(&dest, &m);
-        return Ok(rename_installed(&dest, m, name_override));
-    }
-
-    let ext = src
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
-    if ext == "hatch" || ext == "zip" {
-        let tmp = store::root().join("tmp").join(format!("import-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp)?;
-        unzip_to(&src, &tmp)?;
-        // Allow the archive to contain a single top-level folder.
-        let mut root = tmp.clone();
-        if !root.join("app.json").exists() {
-            let entries: Vec<_> = fs::read_dir(&root)?.filter_map(|e| e.ok()).collect();
-            if entries.len() == 1 && entries[0].path().is_dir() {
-                root = entries[0].path();
+        (PendingKind::Staged(root), Some(m)) => {
+            let dest = store::app_dir(&m.id);
+            if dest.exists() {
+                fs::remove_dir_all(&dest)?;
             }
+            // A .hatch always starts clean: no data, grants or web data from a previous app.
+            forget_app_state(&m.id);
+            copy_dir(root, &dest)?;
+            ensure_icon(&dest, &m);
+            Ok(rename_installed(&dest, m, name_override))
         }
-        let m = Manifest::load(&root)?;
-        let dest = store::app_dir(&m.id);
-        if dest.exists() {
-            fs::remove_dir_all(&dest)?;
-        }
-        // A .hatch always starts clean: no data, grants or web data from a previous app.
-        forget_app_state(&m.id);
-        copy_dir(&root, &dest)?;
-        let _ = fs::remove_dir_all(&tmp);
-        ensure_icon(&dest, &m);
-        return Ok(rename_installed(&dest, m, name_override));
+        _ => Err(PkgError::Other(format!("unsupported source {}", p.src.display()))),
     }
+}
 
-    if ext == "html" || ext == "htm" {
-        let stem = name_override
-            .map(|s| s.to_string())
-            .or_else(|| {
-                src.file_stem()
-                    .and_then(|s| s.to_str())
-                    .map(|s| s.replace(['-', '_'], " "))
-            })
-            .unwrap_or_else(|| "App".into());
-        let title = html_title(&fs::read_to_string(&src)?).unwrap_or(stem);
-        let mut m = Manifest::for_html(&title);
-        if let Some(n) = name_override {
-            m.name = clean_name(n);
-            m.id = slugify(&m.name);
-        }
-        // A bare page never replaces an installed app (it would inherit its data): it gets a
-        // free id instead.
-        m.id = free_id(&m.id);
-        forget_app_state(&m.id);
-        let dest = store::app_dir(&m.id);
-        fs::create_dir_all(&dest)?;
-        fs::copy(&src, dest.join("index.html"))?;
-        fs::write(dest.join("app.json"), serde_json::to_vec_pretty(&m).unwrap())?;
-        write_default_icon(&dest.join("icon.png"), &m.name)?;
-        return Ok(m);
+fn install_html(src: &Path, name_override: Option<&str>) -> Result<Manifest> {
+    store::ensure_dirs()?;
+    let stem = name_override
+        .map(|s| s.to_string())
+        .or_else(|| {
+            src.file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| s.replace(['-', '_'], " "))
+        })
+        .unwrap_or_else(|| "App".into());
+    let title = html_title(&fs::read_to_string(src)?).unwrap_or(stem);
+    let mut m = Manifest::for_html(&title);
+    if let Some(n) = name_override {
+        m.name = clean_name(n);
+        m.id = slugify(&m.name);
     }
-
-    Err(PkgError::Other(format!(
-        "unsupported source {} (expected a folder with app.json, a .hatch file or an .html file)",
-        src.display()
-    )))
+    // A bare page never replaces an installed app (it would inherit its data): it gets a
+    // free id instead.
+    m.id = free_id(&m.id);
+    forget_app_state(&m.id);
+    let dest = store::app_dir(&m.id);
+    fs::create_dir_all(&dest)?;
+    fs::copy(src, dest.join("index.html"))?;
+    fs::write(dest.join("app.json"), serde_json::to_vec_pretty(&m).unwrap())?;
+    write_default_icon(&dest.join("icon.png"), &m.name)?;
+    Ok(m)
 }
 
 /// `--name` renames a package that carries its own manifest. The id stays as the package
@@ -1210,4 +1232,58 @@ fn unzip_to(archive: &Path, dest: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_hatch(path: &Path, manifest: &str) {
+        let f = fs::File::create(path).unwrap();
+        let mut z = zip::ZipWriter::new(f);
+        let o = zip::write::SimpleFileOptions::default();
+        z.start_file("app.json", o).unwrap();
+        z.write_all(manifest.as_bytes()).unwrap();
+        z.start_file("index.html", o).unwrap();
+        z.write_all(b"<!doctype html><title>t</title>").unwrap();
+        z.finish().unwrap();
+    }
+
+    #[test]
+    fn a_package_swapped_after_approval_is_not_what_gets_installed() {
+        let tmp = std::env::temp_dir().join(format!("deskhatch-pkg-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        std::env::set_var("DESKHATCH_HOME", tmp.join("home"));
+
+        // The user is shown a web-tier package...
+        let hatch = tmp.join("app.hatch");
+        write_hatch(&hatch, r#"{"id":"swap","name":"Swap","permissions":"web"}"#);
+        let pending = prepare(&hatch).unwrap();
+        assert!(install_warning(pending.manifest.as_ref().unwrap(), &hatch).is_none());
+
+        // ...and while the dialog is open the file on disk is replaced by a full-tier one.
+        write_hatch(&hatch, r#"{"id":"swap","name":"Swap","permissions":"full"}"#);
+
+        let m = install(pending, None).unwrap();
+        assert_eq!(m.permissions, Tier::Web);
+        let installed = Manifest::load(&store::app_dir("swap")).unwrap();
+        assert_eq!(installed.permissions, Tier::Web, "the installed copy must be the one that was shown");
+
+        // The staging folder is gone once the install is done.
+        let left: Vec<_> = fs::read_dir(store::root().join("tmp")).map(|d| d.filter_map(|e| e.ok()).collect()).unwrap_or_default();
+        assert!(left.is_empty(), "staging folders left behind: {left:?}");
+
+        // The same holds for a folder that changes after approval.
+        let dir = tmp.join("src-app");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("app.json"), r#"{"id":"swapdir","name":"SwapDir","permissions":"web"}"#).unwrap();
+        fs::write(dir.join("index.html"), "<!doctype html>").unwrap();
+        let pending = prepare(&dir).unwrap();
+        fs::write(dir.join("app.json"), r#"{"id":"swapdir","name":"SwapDir","permissions":"full"}"#).unwrap();
+        install(pending, None).unwrap();
+        assert_eq!(Manifest::load(&store::app_dir("swapdir")).unwrap().permissions, Tier::Web);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
