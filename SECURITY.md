@@ -88,6 +88,15 @@ Installing a package that asks for `desktop` or `full`, global hotkeys or a mode
 or that would replace an installed app from another source, shows what it asks for and waits
 for your answer. Without a terminal and without the dialog, the answer is no.
 
+## The shelf
+
+`deskhatch shelf` is a web server, with its own threat model: a member who publishes hostile
+HTML, a hostile web page in a member's browser, a prompt-injected agent, someone on the
+network without a token, and hostile packages and model replies. App HTML is served only from
+a separate content origin, sandboxed and without network; access to it goes through signed
+links that expire after an hour. What each defence is and what is out of scope:
+[docs/shelf.md](docs/shelf.md#threat-model). Run the shelf behind TLS on two host names.
+
 ## Verifying what you run
 
 - Release assets are listed with their SHA-256 in `SHA256SUMS.txt` on the release page.

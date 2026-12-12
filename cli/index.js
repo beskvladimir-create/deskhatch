@@ -11,7 +11,8 @@ const crypto = require('crypto');
 const { spawn, spawnSync } = require('child_process');
 
 const pkg = require('../package.json');
-const VERSION = process.env.DESKHATCH_RUNTIME_VERSION || pkg.version;
+// The npm package and the runtime are versioned apart: the shelf ships in npm only.
+const VERSION = process.env.DESKHATCH_RUNTIME_VERSION || pkg.runtimeVersion || pkg.version;
 const REPO = 'beskvladimir-create/deskhatch';
 const HOME = process.env.DESKHATCH_HOME || path.join(os.homedir(), '.deskhatch');
 const RUNTIME_DIR = path.join(HOME, 'runtime', VERSION);
@@ -141,7 +142,7 @@ function fail(msg) {
 }
 
 function usage() {
-  process.stdout.write(`deskhatch ${VERSION} — turn HTML into real desktop apps
+  process.stdout.write(`deskhatch ${pkg.version} (runtime ${VERSION}) — turn HTML into real desktop apps
 
   npx deskhatch install <page.html | app-folder | file.hatch> [--name N] [--standalone] [--run]
   npx deskhatch new "<what the app should do>" [--name N] [--tier web|desktop|full] [--model M] [--run]
@@ -153,6 +154,16 @@ function usage() {
   npx deskhatch key <provider>      store an API key in the OS keychain (read from stdin)
   npx deskhatch models | doctor
   npx deskhatch update              re-download the runtime, re-create the launchers, drop stale ones
+
+  Team shelf (docs/shelf.md):
+  npx deskhatch shelf serve [--data DIR] [--port 8787] [--url URL --content-url URL] [--allow-public] [--trust-proxy]
+                            [--llm-endpoint URL --llm-model M]   (key in DESKHATCH_SHELF_LLM_KEY)
+  npx deskhatch shelf login <url>   save your shelf token (read from stdin)
+  npx deskhatch shelf user add <name> [--admin] | user remove <name> | user token <name>
+  npx deskhatch publish <page.html | file.hatch | app-folder | installed-id>
+                        [--slug S] [--name N] [--tags a,b] [--visibility private|team|public] [--notes T] [--shelf URL]
+  npx deskhatch install <shelf download link>
+  npx deskhatch mcp [--shelf URL]   MCP server (stdio) for agents: search and publish
 `);
 }
 
@@ -179,11 +190,112 @@ function canMountFuse(io = fs, pathEnv = process.env.PATH || '') {
   return false;
 }
 
+function opt(args, name) {
+  const i = args.indexOf(name);
+  return i >= 0 ? args[i + 1] : undefined;
+}
+
+function readStdin() {
+  if (process.stdin.isTTY) process.stderr.write('paste the token and press Enter: ');
+  return new Promise((resolve) => {
+    let data = '';
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', (c) => { data += c; if (process.stdin.isTTY && data.includes('\n')) process.stdin.pause(), resolve(data); });
+    process.stdin.on('end', () => resolve(data));
+  });
+}
+
+async function shelfCommand(args) {
+  const sub = args[1];
+  if (sub === 'serve') {
+    const { createShelf } = require('../shelf/server');
+    const llmEndpoint = opt(args, '--llm-endpoint');
+    const shelf = createShelf({
+      data: opt(args, '--data') || process.env.DESKHATCH_SHELF_DATA || path.join(HOME, 'shelf'),
+      host: opt(args, '--host') || '127.0.0.1',
+      port: Number(opt(args, '--port') || 8787),
+      contentPort: opt(args, '--content-port') ? Number(opt(args, '--content-port')) : undefined,
+      url: opt(args, '--url'),
+      contentUrl: opt(args, '--content-url'),
+      allowPublic: args.includes('--allow-public'),
+      trustProxy: args.includes('--trust-proxy'),
+      maxBody: opt(args, '--max-body') ? Number(opt(args, '--max-body')) * 1024 * 1024 : undefined,
+      llm: llmEndpoint ? { endpoint: llmEndpoint, model: opt(args, '--llm-model'), key: process.env.DESKHATCH_SHELF_LLM_KEY || null } : null,
+    });
+    if (llmEndpoint && !opt(args, '--llm-model')) fail('--llm-endpoint needs --llm-model');
+    const where = await shelf.listen();
+    if (Object.keys(shelf.store.db.users).length === 0) {
+      const token = shelf.store.createUser('admin', 'admin');
+      process.stdout.write(`\n  First start: an admin was created. Its token is shown once:\n\n    ${token}\n\n  Sign in with it at ${where.url}/#/login and add people under People.\n\n`);
+    }
+    process.stdout.write(`deskhatch shelf on ${where.url} (app content on ${where.contentUrl})\n`);
+    if (llmEndpoint) process.stdout.write(`remix with ${opt(args, '--llm-model')} at ${llmEndpoint}\n`);
+    const stop = () => shelf.close().then(() => process.exit(0));
+    process.on('SIGINT', stop);
+    process.on('SIGTERM', stop);
+    return;
+  }
+  const client = require('../shelf/client');
+  if (sub === 'login') {
+    if (!args[2]) return usage();
+    const token = (await readStdin()).trim();
+    const origin = client.saveLogin(args[2], token);
+    const me = await client.call({ origin, token }, 'GET', '/api/config');
+    if (!me.user) fail('the shelf did not accept that token');
+    process.stdout.write(`signed in to ${origin} as ${me.user.name} (${me.user.role})\n`);
+    return;
+  }
+  if (sub === 'user') {
+    const t = client.target(opt(args, '--shelf'));
+    const action = args[2];
+    const name = args[3];
+    if (!name) return usage();
+    let r;
+    if (action === 'add') r = await client.call(t, 'POST', '/api/users', { body: { name, role: args.includes('--admin') ? 'admin' : 'member' } });
+    else if (action === 'token') r = await client.call(t, 'POST', `/api/users/${encodeURIComponent(name)}/token`);
+    else if (action === 'remove') { await client.call(t, 'DELETE', `/api/users/${encodeURIComponent(name)}`); return process.stdout.write(`removed ${name}\n`); }
+    else return usage();
+    process.stdout.write(`token for ${r.name} (shown once):\n${r.token}\n`);
+    return;
+  }
+  usage();
+}
+
+async function publishCommand(args) {
+  const client = require('../shelf/client');
+  const src = args[1];
+  if (!src) return usage();
+  const t = client.target(opt(args, '--shelf'));
+  let buf;
+  if (fs.existsSync(src)) {
+    buf = client.payloadFor(src);
+  } else if (/^[a-z0-9][a-z0-9-]{0,63}$/.test(src)) {
+    // An installed app: let the runtime export it.
+    const bin = await ensureRuntime();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'deskhatch-publish-'));
+    const r = spawnSync(bin, ['export', src, '--out', dir], { stdio: ['ignore', 'ignore', 'inherit'] });
+    if (r.status !== 0) fail(`could not export the installed app ${src}`);
+    buf = fs.readFileSync(path.join(dir, `${src}.hatch`));
+    fs.rmSync(dir, { recursive: true, force: true });
+  } else {
+    fail(`${src}: no such file, folder or installed app`);
+  }
+  const r = await client.publish(t, buf, {
+    slug: opt(args, '--slug'), name: opt(args, '--name'), tags: opt(args, '--tags'),
+    visibility: opt(args, '--visibility'), notes: opt(args, '--notes'), description: opt(args, '--description'),
+  });
+  process.stdout.write(`published ${r.app.name} v${r.version} (${r.app.visibility}, tier ${r.app.tier})\n${r.url}\n`);
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const cmd = args[0];
   if (!cmd || cmd === '-h' || cmd === '--help' || cmd === 'help') return usage();
-  if (cmd === '--version' || cmd === '-V') return process.stdout.write(VERSION + '\n');
+  if (cmd === '--version' || cmd === '-V') return process.stdout.write(`${pkg.version} (runtime ${VERSION})\n`);
+  // The shelf commands are plain Node: no runtime download.
+  if (cmd === 'shelf') return shelfCommand(args);
+  if (cmd === 'publish') return publishCommand(args);
+  if (cmd === 'mcp') return require('../shelf/mcp').serve({ shelf: opt(args, '--shelf') });
 
   if (cmd === 'update') {
     const bin = await ensureRuntime({ force: true });
@@ -199,7 +311,19 @@ async function main() {
     case 'gallery': fwd = []; detach = true; break;
     case 'run': if (!args[1]) return usage(); fwd = ['--app', args[1]]; detach = true; break;
     case 'dev': if (!args[1]) return usage(); fwd = ['--dev', path.resolve(args[1])]; break;
-    case 'install': if (!args[1]) return usage(); fwd = ['install', path.resolve(args[1]), ...args.slice(2)]; break;
+    case 'install': {
+      if (!args[1]) return usage();
+      let src = args[1];
+      // A shelf link: fetch the package, check it, and hand it to the runtime, which asks
+      // for consent exactly as it does for a file.
+      if (/^https?:\/\//i.test(src)) {
+        src = await require('../shelf/client').downloadPackage(src);
+        const tmpDir = path.dirname(src);
+        process.on('exit', () => { try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) {} });
+      }
+      fwd = ['install', path.resolve(src), ...args.slice(2)];
+      break;
+    }
     default: fwd = args;
   }
 

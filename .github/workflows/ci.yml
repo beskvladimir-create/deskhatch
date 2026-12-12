@@ -14,6 +14,19 @@ permissions:
   contents: read
 
 jobs:
+  shelf:
+    runs-on: ubuntu-22.04
+    strategy:
+      matrix:
+        node: [18, 20, 22]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Shelf tests (no runtime needed)
+        run: node tests/shelf.test.js
+
   linux:
     runs-on: ubuntu-22.04
     steps:
@@ -38,6 +51,8 @@ jobs:
         env:
           DESKHATCH_BIN: ${{ github.workspace }}/runtime/target/debug/deskhatch
         run: node cli/test.js
+      - name: Shelf tests
+        run: node tests/shelf.test.js
       - name: Headless smoke test (window + hatch API)
         env:
           DESKHATCH_HOME: /tmp/dh

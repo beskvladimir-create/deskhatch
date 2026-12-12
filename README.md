@@ -1,6 +1,6 @@
 # deskhatch
 
-**Turn any AI-generated HTML into a real desktop app.** Own icon, own window, notifications, tray, global hotkeys, scoped file access. Offline. No account. Your model (Ollama, LM Studio, llama.cpp, or any API key). macOS and Linux.
+**Turn any AI-generated HTML into a real desktop app, and share it with your team on a shelf you host yourself.** Own icon, own window, notifications, tray, global hotkeys, scoped file access. Offline. No account. Your model (Ollama, LM Studio, llama.cpp, or any API key). macOS and Linux.
 
 Claude recently added "Install as app" for its artifacts. It is great, and it is closed: online only, signed in only, no Linux, metered through your subscription. deskhatch is the open version of the same idea, and it works with HTML from anywhere: Claude, ChatGPT, Gemini, your editor, a 2009 jQuery page.
 
@@ -18,6 +18,7 @@ npx deskhatch new "a pomodoro timer with a tray icon and a daily log"   # your m
 - **Your one-off AI pages become real tools.** The calculator, habit tracker or timer that ChatGPT or Claude wrote for you stops living in a browser tab. One command, and it has an icon in the dock, a window, notifications and a hotkey.
 - **Private automation without code or cloud.** "Summarise every contract in this folder" as an app that talks to Ollama on your machine and sees only the folder you picked. Nothing leaves the computer.
 - **Apps you can hand to someone.** Export a `.hatch` file, send it, the other person double-clicks it. No store, no account, no build.
+- **A shelf for your team.** `npx deskhatch shelf serve` starts a gallery on your own server: people and agents publish apps, colleagues preview them, install them with one click, remix them with the team's model, and roll back any version. See [the shelf](#the-shelf-your-teams-apps-on-your-server).
 - **Linux, and no sign-in.** The only version of this idea that runs there.
 
 Not for you if a browser tab is enough, or if you would rather wire up Tauri or Electron yourself.
@@ -67,6 +68,55 @@ Full API and manifest: [SPEC.md](SPEC.md).
 | `full` | only `allowedHosts` | via runtime | ✓ | home folder |
 
 The tier is enforced by the runtime and by the page's content-security-policy; the HTML cannot escalate itself. See [Security notes](#security-notes) for exactly what each tier can and cannot reach. A `web` app from a stranger cannot phone home, read files or load remote scripts, images or fonts. Remote media for `desktop` and `full` come only from `allowedHosts`. Keys live in the OS keychain, never in a package, and go only to model endpoints you configured: an `endpoint` in `app.json` is used only if it is one you set. Installing a package that asks for `desktop` or `full`, names a model endpoint or replaces an installed app shows what it asks for and waits for your yes (`--yes` skips the question in scripts).
+
+## The shelf: your team's apps, on your server
+
+Claude now has Explore, a gallery where coworkers find each other's artifacts and make their own copy. It is a good idea and it is closed. The deskhatch shelf is the open version: one command on a machine you control, any model, HTML from any tool, and an Install button that turns what you see into a desktop app.
+
+```bash
+npx deskhatch shelf serve                       # http://127.0.0.1:8787, prints the first admin token once
+npx deskhatch shelf login http://127.0.0.1:8787 # paste your token
+npx deskhatch publish page.html --tags finance  # or a .hatch, an app folder, or an installed app id
+```
+
+<p align="center">
+  <img src="docs/img/shelf.png" width="760" alt="An app on the deskhatch shelf: live preview, install, remix, versions">
+</p>
+
+- **Browse and preview.** Search, tags, people's pages, admin pins on top. Every app runs live in the page, offline and sandboxed.
+- **Install.** One click downloads a `.hatch`; double-click it and deskhatch shows what the app asks for before installing. Or copy `npx deskhatch install "<link>"`.
+- **Remix.** Write what should be different. The team's model (Ollama by default, or any OpenAI-compatible endpoint) writes a new version, saved as your own private copy that remembers its parent.
+- **Versions.** Every publish is a new version. Roll back with one click.
+- **Who sees what.** Private, team, or public (only if you start the shelf with `--allow-public`).
+- **Agents publish too.** `npx deskhatch mcp` is an MCP server with `shelf_search`, `shelf_get_app`, `shelf_publish_html` and `shelf_publish_file`. Agent publishes are private unless the agent says otherwise.
+
+| | Claude Explore | **deskhatch shelf** |
+|---|---|---|
+| Where it runs | claude.ai | **your server** (one command or Docker) |
+| Plans | company page on Team and Enterprise; public profile on Ultra | **free, MIT** |
+| Model for "make your own" | Claude | **any**: Ollama, llama.cpp, LM Studio or any OpenAI-compatible API |
+| Source of the HTML | made by describing it to Claude | **anything**: Claude, ChatGPT, Gemini, your editor |
+| EU and UK | public page not available | **wherever you run it** |
+| HIPAA-ready organisations | not available yet | **your server, your controls** |
+| Versions and rollback | — | **yes** |
+| Install as a desktop app | separate feature | **one click from the shelf** |
+| Agents publish | — | **MCP server** |
+
+Facts about Explore are from Anthropic's announcement of 9 December 2026 (beta on web and desktop).
+
+### Run it for a team
+
+```bash
+# Docker: two ports, one volume
+docker build -f shelf/Dockerfile -t deskhatch-shelf .
+docker run -p 8787:8787 -p 8788:8788 -v shelf-data:/data \
+  -e SHELF_URL=https://shelf.example.com -e SHELF_CONTENT_URL=https://shelf-content.example.com \
+  -e SHELF_LLM_ENDPOINT=http://ollama:11434/v1 -e SHELF_LLM_MODEL=qwen2.5-coder:7b deskhatch-shelf
+```
+
+App pages are served from a second origin, so put the shelf behind TLS on **two host names** (for example `shelf.` and `shelf-content.`) and pass them as `--url` and `--content-url`. The reverse proxy must keep the `Host` header, and add `--trust-proxy` (`-e SHELF_ARGS=--trust-proxy` in Docker) so the sign-in limit sees real client addresses. Add people under **People** in the shelf, or with `npx deskhatch shelf user add alice`. A model key for remix goes in `DESKHATCH_SHELF_LLM_KEY` and never leaves the server.
+
+How the shelf keeps one person's HTML away from everyone else's session, and what it does not defend against: [docs/shelf.md](docs/shelf.md).
 
 ## Install
 
@@ -131,12 +181,14 @@ npx deskhatch export my-app                # → my-app.hatch to share
 
 ## Status
 
-v0.2. The macOS runtime is signed with a Developer ID certificate and notarised by Apple, so it opens from a browser download without the Privacy & Security detour. Runtime, CLI, tiers, model bridge and generation are covered by headless tests on Linux (Ubuntu 22.04) in CI; macOS builds are produced by the release workflow. What is still open:
+v0.3: the shelf (npm package 0.3.0; the desktop runtime stays 0.2.5). The macOS runtime is signed with a Developer ID certificate and notarised by Apple, so it opens from a browser download without the Privacy & Security detour. Runtime, CLI, tiers, model bridge and generation are covered by headless tests on Linux (Ubuntu 22.04) in CI; macOS builds are produced by the release workflow. What is still open:
 
 - **Windows**: the runtime compiles, launchers and signing do not exist yet. Vote on [#1](https://github.com/beskvladimir-create/deskhatch/issues/1).
 - macOS: apps that share the runtime bundle are called "Deskhatch" by the system (menu bar, app switcher, notification settings) because that is the bundle they run from. `install --standalone` fixes it at the cost of a runtime copy per app; making that the default is still open in [#2](https://github.com/beskvladimir-create/deskhatch/issues/2).
 - Streaming replies from `hatch.llm.chat` ([#3](https://github.com/beskvladimir-create/deskhatch/issues/3)).
 - Importing a Claude artifact straight from its share link ([#4](https://github.com/beskvladimir-create/deskhatch/issues/4)).
+- A **Shelves** tab in the desktop gallery, so installing from a shelf skips the download; it comes with the next runtime.
+- Sign-in to the shelf through your company's identity provider (OIDC); today people sign in with a token an admin gives them.
 
 Issues and PRs welcome.
 Built something with it? Add it to [docs/showcase.md](docs/showcase.md) and put the badge in your README:
@@ -162,7 +214,8 @@ test-only `--eval` hook, so a fix can be checked without a mouse.
 
 ```bash
 cd runtime && cargo build && cargo test
-cd .. && DESKHATCH_BIN=$PWD/runtime/target/debug/deskhatch npm test        # CLI + regressions
+cd .. && node tests/shelf.test.js                                           # shelf: no runtime needed
+DESKHATCH_BIN=$PWD/runtime/target/debug/deskhatch npm test                   # CLI + shelf + regressions
 DESKHATCH_BIN=$PWD/runtime/target/debug/deskhatch DESKHATCH_GUI=1 node tests/run.js   # also the window cases
 ```
 
