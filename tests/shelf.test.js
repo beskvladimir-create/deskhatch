@@ -343,7 +343,7 @@ async function integration() {
     const [, , t] = pth.split('/');
     const [vid, exp, sig] = t.split('.');
     const tries = [
-      `/c/${vid}.${exp}.${sig.slice(0, -1)}A/index.html`,
+      `/c/${vid}.${exp}.${sig.slice(0, -1)}${sig.endsWith('A') ? 'B' : 'A'}/index.html`, // always a different last char
       `/c/${vid}.${Number(exp) + 1000}.${sig}/index.html`,
       `/c/${'0'.repeat(24)}.${exp}.${sig}/index.html`,
       `/c/${vid}.${Date.now() - 1000}.${sig}/index.html`,
