@@ -80,7 +80,7 @@ npx deskhatch publish page.html --tags finance  # or a .hatch, an app folder, or
 ```
 
 <p align="center">
-  <img src="docs/img/shelf.png" width="760" alt="An app on the deskhatch shelf: live preview, install, remix, versions">
+  <img src="docs/img/shelf-demo.gif" width="760" alt="The deskhatch shelf: open an app, try it in the live preview, get the install command, remix it with the team's model into a private copy">
 </p>
 
 - **Browse and preview.** Search, tags, people's pages, admin pins on top. Every app runs live in the page, offline and sandboxed.
